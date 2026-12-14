@@ -1,6 +1,7 @@
 """Proxy pool & built-in two-hop proxy chain routes extracted from webapp.py."""
 from __future__ import annotations
 
+import errno
 import json
 import os
 import secrets
@@ -33,10 +34,25 @@ def _write_env_proxy_pool(env_path: Path, new_val: str) -> None:
                 out.append(line)
         if not updated:
             out.append(f"PROXY_POOL={new_val}")
+        content = "\n".join(out) + "\n"
         env_path.parent.mkdir(parents=True, exist_ok=True)
         tmp = env_path.parent / f".{env_path.name}.{secrets.token_hex(6)}.tmp"
-        tmp.write_text("\n".join(out) + "\n", encoding="utf-8")
-        os.replace(tmp, env_path)
+        try:
+            tmp.write_text(content, encoding="utf-8")
+            try:
+                os.replace(tmp, env_path)
+            except OSError as exc:
+                if exc.errno not in {errno.EBUSY, errno.EXDEV}:
+                    raise
+                with env_path.open("w", encoding="utf-8", newline="\n") as direct:
+                    direct.write(content)
+                    direct.flush()
+                    os.fsync(direct.fileno())
+        finally:
+            try:
+                tmp.unlink(missing_ok=True)
+            except OSError:
+                pass
         os.environ["PROXY_POOL"] = new_val
 
 

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import errno
 import os
 import re
 import secrets
@@ -616,13 +617,23 @@ class SmsConfigStore:
             output.append("# ---- Hero SMS settings ----")
             output.extend(f"{key}={_env_value(value)}" for key, value in pending.items())
 
+        content = "\n".join(output).rstrip("\n") + "\n"
         temporary = self.env_path.parent / f".{self.env_path.name}.{secrets.token_hex(8)}.tmp"
         try:
             with temporary.open("x", encoding="utf-8", newline="\n") as handle:
-                handle.write("\n".join(output).rstrip("\n") + "\n")
+                handle.write(content)
                 handle.flush()
                 os.fsync(handle.fileno())
-            os.replace(temporary, self.env_path)
+            try:
+                os.replace(temporary, self.env_path)
+            except OSError as exc:
+                # Docker 单文件挂载 .env 时，rename 覆盖挂载点会触发 EBUSY/EXDEV，回退为原地安全覆写
+                if exc.errno not in {errno.EBUSY, errno.EXDEV}:
+                    raise
+                with self.env_path.open("w", encoding="utf-8", newline="\n") as direct:
+                    direct.write(content)
+                    direct.flush()
+                    os.fsync(direct.fileno())
             try:
                 os.chmod(self.env_path, 0o600)
             except OSError:
