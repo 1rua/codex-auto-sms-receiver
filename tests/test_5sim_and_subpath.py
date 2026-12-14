@@ -358,6 +358,8 @@ def test_subpath_reverse_proxy_auth_and_base_path_rendering(tmp_path: Path, monk
     assert 'id="selectProvider5sim"' in html_prefixed
     assert 'id="fivesimSelectionMode"' in html_prefixed
     assert 'id="query5simAllPrices"' in html_prefixed
+    assert "data-fivesim-country" in html_prefixed
+    assert "data-pick-5sim-country" not in html_prefixed
 
     index_root = client.get("/")
     assert index_root.status_code == 200

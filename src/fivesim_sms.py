@@ -134,26 +134,36 @@ def _fivesim_proxy_url() -> str:
     return _first_proxy(os.getenv("PROXY_POOL", ""))
 
 
+def _extract_digits_code(text: str) -> str:
+    body = str(text or "").strip()
+    if not body:
+        return ""
+    # 兼容 OpenAI 可能发送的 123-456 格式或连续 4-8 位数字验证码
+    hyphen = re.search(r"\b(\d{3})-(\d{3})\b", body)
+    if hyphen:
+        return hyphen.group(1) + hyphen.group(2)
+    match = re.search(r"\b(\d{4,8})\b", body)
+    return match.group(1) if match else ""
+
+
 def _extract_code(payload: Mapping[str, Any]) -> str:
     sms_list = payload.get("sms")
     if isinstance(sms_list, list):
         for item in reversed(sms_list):
             if isinstance(item, Mapping):
-                direct_code = str(item.get("code") or "").strip()
+                direct_code = _extract_digits_code(str(item.get("code") or "")) or str(item.get("code") or "").strip()
                 if direct_code:
                     return direct_code
-                body = str(item.get("text") or "").strip()
-                if body:
-                    match = re.search(r"\b(\d{4,8})\b", body)
-                    if match:
-                        return match.group(1)
+                body_code = _extract_digits_code(str(item.get("text") or ""))
+                if body_code:
+                    return body_code
             elif isinstance(item, str) and item.strip():
-                match = re.search(r"\b(\d{4,8})\b", item)
-                if match:
-                    return match.group(1)
+                body_code = _extract_digits_code(item)
+                if body_code:
+                    return body_code
     direct = str(payload.get("code") or "").strip()
     if direct:
-        return direct
+        return _extract_digits_code(direct) or direct
     return ""
 
 
