@@ -214,6 +214,7 @@ class SmsConfigStore:
         "GETATEXT_MAX_PRICE",
         # 5sim settings.
         "FIVESIM_API_KEY",
+        "FIVESIM_SELECTION_MODE",
         "FIVESIM_COUNTRY",
         "FIVESIM_OPERATOR",
         "FIVESIM_PRODUCT",
@@ -275,6 +276,9 @@ class SmsConfigStore:
             active_provider = "hero"
         getatext_max_price = stored_price("GETATEXT_MAX_PRICE", label="Getatext 价格上限") or "0.20"
         fivesim_max_price = stored_price("FIVESIM_MAX_PRICE", label="5sim 价格上限")
+        fivesim_selection_mode = values["FIVESIM_SELECTION_MODE"].strip().lower()
+        if fivesim_selection_mode not in {"auto", "manual"}:
+            fivesim_selection_mode = "auto"
         try:
             country_max_prices = normalize_country_max_prices(values["HERO_SMS_COUNTRY_MAX_PRICES"])
         except ValueError:
@@ -301,6 +305,7 @@ class SmsConfigStore:
             "getatext_service": values["GETATEXT_SERVICE"].strip() or "chatgpt",
             "getatext_max_price": getatext_max_price,
             "getatext_credential_configured": getatext_configured,
+            "fivesim_selection_mode": fivesim_selection_mode,
             "fivesim_country": values["FIVESIM_COUNTRY"].strip() or "any",
             "fivesim_operator": values["FIVESIM_OPERATOR"].strip() or "any",
             "fivesim_product": values["FIVESIM_PRODUCT"].strip() or "openai",
@@ -417,6 +422,16 @@ class SmsConfigStore:
             )
             or "0.20"
         )
+        fivesim_selection_mode = (
+            _single_line(
+                payload.get("fivesim_selection_mode", current["FIVESIM_SELECTION_MODE"] or "auto"),
+                field="5sim 选号模式",
+                max_length=20,
+            ).lower()
+            or "auto"
+        )
+        if fivesim_selection_mode not in {"auto", "manual"}:
+            raise ValueError("5sim 选号模式仅支持 auto（自动择优）或 manual（手动指定）")
         fivesim_country = (
             _single_line(
                 payload.get("fivesim_country", current["FIVESIM_COUNTRY"] or "any"),
@@ -518,6 +533,7 @@ class SmsConfigStore:
             "HERO_SMS_REUSE_ENABLED": "true" if reuse_enabled else "false",
             "GETATEXT_SERVICE": getatext_service,
             "GETATEXT_MAX_PRICE": getatext_max_price,
+            "FIVESIM_SELECTION_MODE": fivesim_selection_mode,
             "FIVESIM_COUNTRY": fivesim_country,
             "FIVESIM_OPERATOR": fivesim_operator,
             "FIVESIM_PRODUCT": fivesim_product,

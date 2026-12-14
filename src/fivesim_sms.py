@@ -22,6 +22,7 @@ import threading
 import time
 from dataclasses import dataclass, field
 from decimal import Decimal, InvalidOperation
+from pathlib import Path
 from types import ModuleType
 from typing import Any, Mapping
 from urllib.parse import quote
@@ -31,8 +32,11 @@ FIVESIM_API_BASE = "https://5sim.net/v1"
 FIVESIM_DEFAULT_COUNTRY = "any"
 FIVESIM_DEFAULT_OPERATOR = "any"
 FIVESIM_DEFAULT_PRODUCT = "openai"
+FIVESIM_DEFAULT_SELECTION_MODE = "auto"
 
 _PRICE_CACHE_TTL_SECONDS = 45.0
+_ROUTE_FAIL_COOLDOWN_SECONDS = 300.0
+_ROUTE_OOS_COOLDOWN_SECONDS = 45.0
 
 
 class FiveSimSmsError(RuntimeError):
@@ -85,6 +89,13 @@ def _normalize_product(value: Any) -> str:
         return FIVESIM_DEFAULT_PRODUCT
     cleaned = re.sub(r"[^a-z0-9_-]+", "", text)
     return cleaned or FIVESIM_DEFAULT_PRODUCT
+
+
+def _normalize_selection_mode(value: Any) -> str:
+    text = str(value or "").strip().lower()
+    if text in {"manual", "fixed"}:
+        return "manual"
+    return "auto"
 
 
 def _parse_optional_price(value: Any) -> Decimal | None:
@@ -146,6 +157,53 @@ def _extract_code(payload: Mapping[str, Any]) -> str:
     return ""
 
 
+def _effective_rate(row: Mapping[str, Any]) -> float:
+    """综合当前成功率与 24h 成功率，用于高成功率号段优先排序。"""
+
+    try:
+        rate = float(row.get("rate") or 0.0)
+    except (TypeError, ValueError):
+        rate = 0.0
+    raw_rate24 = row.get("rate24")
+    if raw_rate24 is None or raw_rate24 == "":
+        return rate
+    try:
+        rate24 = float(raw_rate24)
+    except (TypeError, ValueError):
+        return rate
+    if rate > 0 and rate24 > 0:
+        return round(rate * 0.6 + rate24 * 0.4, 2)
+    return max(rate, rate24)
+
+
+def sort_5sim_offers(
+    offers: list[dict[str, Any]],
+    *,
+    sort_by: str = "rate",
+) -> list[dict[str, Any]]:
+    """按成功率优先（默认）或价格优先排序 5sim 报价。"""
+
+    mode = str(sort_by or "rate").strip().lower()
+    copied = [dict(item) for item in offers]
+    if mode == "cost":
+        copied.sort(
+            key=lambda item: (
+                float(item.get("cost") or 0.0),
+                -_effective_rate(item),
+                -int(item.get("count") or 0),
+            )
+        )
+    else:
+        copied.sort(
+            key=lambda item: (
+                -_effective_rate(item),
+                float(item.get("cost") or 0.0),
+                -int(item.get("count") or 0),
+            )
+        )
+    return copied
+
+
 def flatten_5sim_prices(
     raw_payload: Mapping[str, Any],
     *,
@@ -154,8 +212,8 @@ def flatten_5sim_prices(
 ) -> list[dict[str, Any]]:
     """兼容 5sim 两种价格响应嵌套结构并输出统一列表。
 
-    - 带 country 与 product 时返回 ``{country: {product: {operator: {cost, count, rate}}}}``
-    - 仅带 product 时返回 ``{product: {country: {operator: {cost, count, rate}}}}``
+    - 带 country 与 product 时返回 ``{country: {product: {operator: {cost, count, rate, rate24}}}}``
+    - 仅带 product 时返回 ``{product: {country: {operator: {cost, count, rate, rate24}}}}``
     """
 
     if not isinstance(raw_payload, Mapping):
@@ -185,16 +243,22 @@ def flatten_5sim_prices(
                 rate = float(info.get("rate") or 0.0)
             except (TypeError, ValueError):
                 rate = 0.0
-            rows.append(
-                {
-                    "country": c_name,
-                    "product": p_name,
-                    "operator": str(op_name).strip().lower(),
-                    "cost": cost,
-                    "count": count,
-                    "rate": rate,
-                }
-            )
+            raw_r24 = info.get("rate24")
+            try:
+                rate24 = float(raw_r24) if raw_r24 not in (None, "") else None
+            except (TypeError, ValueError):
+                rate24 = None
+            row: dict[str, Any] = {
+                "country": c_name,
+                "product": p_name,
+                "operator": str(op_name).strip().lower(),
+                "cost": cost,
+                "count": count,
+                "rate": rate,
+                "rate24": rate24,
+            }
+            row["score"] = _effective_rate(row)
+            rows.append(row)
 
     # 结构 A: {product: {country: {operator: {...}}}}
     if target_product in raw_payload and isinstance(raw_payload[target_product], Mapping):
@@ -219,7 +283,7 @@ def flatten_5sim_prices(
 
 
 class FiveSimSmsAdapter:
-    """5sim v1 REST API 鉴权客户端。"""
+    """5sim v1 REST API 鉴权客户端，支持自动择优（成功率优先+冷却轮换）与手动指定模式。"""
 
     def __init__(
         self,
@@ -229,7 +293,9 @@ class FiveSimSmsAdapter:
         operator: str | None = None,
         product: str | None = None,
         max_price: float | str | Decimal | None = None,
+        selection_mode: str | None = None,
         proxy_url: str | None = None,
+        cooldown_file: Path | str | None = None,
         provider_error: type[Exception] = FiveSimSmsError,
         no_numbers_error: type[Exception] = FiveSimNoNumbersError,
         no_balance_error: type[Exception] = FiveSimNoBalanceError,
@@ -253,12 +319,117 @@ class FiveSimSmsAdapter:
             else os.getenv("FIVESIM_MAX_PRICE", "")
         )
         self._max_price = _parse_optional_price(raw_max_price)
+        self._selection_mode = _normalize_selection_mode(
+            selection_mode
+            if selection_mode is not None
+            else os.getenv("FIVESIM_SELECTION_MODE", FIVESIM_DEFAULT_SELECTION_MODE)
+        )
         self._proxy_url = _fivesim_proxy_url() if proxy_url is None else _first_proxy(proxy_url)
+        self._cooldown_file_override = Path(cooldown_file) if cooldown_file else None
         self._provider_error = provider_error
         self._no_numbers_error = no_numbers_error
         self._no_balance_error = no_balance_error
         self._price_cache_lock = threading.RLock()
         self._price_cache: dict[tuple[str, str], tuple[float, list[dict[str, Any]]]] = {}
+        self._route_lock = threading.RLock()
+        # key: "country/operator" -> (fail_count, cooldown_until_wall_ts)
+        self._route_cooldowns: dict[str, tuple[int, float]] = {}
+
+    def _cooldown_path(self) -> Path | None:
+        if self._cooldown_file_override is not None:
+            return self._cooldown_file_override
+        explicit = str(os.getenv("FIVESIM_COOLDOWN_FILE", "") or "").strip()
+        if explicit:
+            return Path(explicit)
+        data_dir = Path(__file__).resolve().parents[1] / "data"
+        if data_dir.is_dir():
+            return data_dir / "fivesim-route-cooldown.json"
+        return None
+
+    @staticmethod
+    def _route_key(country: str, operator: str) -> str:
+        return f"{_normalize_country_slug(country) or 'any'}/{_normalize_operator(operator)}"
+
+    def _load_route_cooldowns(self) -> dict[str, tuple[int, float]]:
+        now = time.time()
+        merged: dict[str, tuple[int, float]] = {}
+        path = self._cooldown_path()
+        if path is not None and path.is_file():
+            try:
+                loaded = json.loads(path.read_text(encoding="utf-8"))
+                if isinstance(loaded, dict):
+                    for key, entry in loaded.items():
+                        if not isinstance(entry, Mapping):
+                            continue
+                        until = float(entry.get("until") or 0.0)
+                        fails = int(entry.get("fails") or 0)
+                        if until > now and fails > 0:
+                            merged[str(key)] = (fails, until)
+            except Exception:
+                pass
+        with self._route_lock:
+            for key, (fails, until) in list(self._route_cooldowns.items()):
+                if until <= now:
+                    self._route_cooldowns.pop(key, None)
+                    continue
+                prev = merged.get(key)
+                if prev is None or until > prev[1] or fails > prev[0]:
+                    merged[key] = (max(fails, prev[0] if prev else 0), max(until, prev[1] if prev else 0.0))
+        return merged
+
+    def record_route_outcome(
+        self,
+        country: str,
+        operator: str,
+        *,
+        ok: bool,
+        cooldown_seconds: float = _ROUTE_FAIL_COOLDOWN_SECONDS,
+    ) -> None:
+        """记录某个 (国家, 运营商) 号段的使用结果，失败时自动降权冷却。"""
+
+        key = self._route_key(country, operator)
+        now = time.time()
+        with self._route_lock:
+            if ok:
+                self._route_cooldowns.pop(key, None)
+            else:
+                prev_fails, _ = self._route_cooldowns.get(key, (0, 0.0))
+                new_fails = prev_fails + 1
+                duration = min(1800.0, float(cooldown_seconds) * min(new_fails, 4))
+                self._route_cooldowns[key] = (new_fails, now + duration)
+
+        path = self._cooldown_path()
+        if path is None:
+            return
+        try:
+            data: dict[str, Any] = {}
+            if path.is_file():
+                loaded = json.loads(path.read_text(encoding="utf-8"))
+                if isinstance(loaded, dict):
+                    data = loaded
+            # 清理过期记录
+            data = {
+                k: v
+                for k, v in data.items()
+                if isinstance(v, Mapping) and float(v.get("until") or 0.0) > now
+            }
+            if ok:
+                data.pop(key, None)
+            else:
+                prev = data.get(key) if isinstance(data.get(key), Mapping) else {}
+                new_fails = int(prev.get("fails") or 0) + 1
+                duration = min(1800.0, float(cooldown_seconds) * min(new_fails, 4))
+                data[key] = {
+                    "fails": new_fails,
+                    "until": now + duration,
+                    "updated_at": now,
+                }
+            path.parent.mkdir(parents=True, exist_ok=True)
+            tmp = path.with_suffix(".tmp")
+            tmp.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
+            os.replace(tmp, path)
+        except Exception:
+            pass
 
     def _headers(self, *, authenticated: bool = True) -> dict[str, str]:
         headers = {"Accept": "application/json"}
@@ -388,37 +559,47 @@ class FiveSimSmsAdapter:
             self._price_cache[cache_key] = (time.monotonic(), [dict(item) for item in rows])
         return rows
 
-    def _select_candidates_within_budget(
+    def _select_auto_candidates(
         self,
         http: Any,
         *,
         country: str,
         operator: str,
         product: str,
-        max_price: Decimal,
+        max_price: Decimal | None,
     ) -> list[tuple[str, str, float]]:
         rows = self.get_prices(http, country=country, product=product, use_cache=True)
+        cooldowns = self._load_route_cooldowns()
+        now = time.time()
         matched: list[dict[str, Any]] = []
         for row in rows:
             if int(row.get("count") or 0) <= 0:
                 continue
             if operator != "any" and str(row.get("operator") or "") != operator:
                 continue
-            try:
-                cost_dec = Decimal(str(row.get("cost")))
-            except InvalidOperation:
-                continue
-            if cost_dec <= max_price:
-                matched.append(row)
-        # 优先选择有历史成功率记录且价格较低的运营商
-        matched.sort(
-            key=lambda item: (
-                0 if float(item.get("rate") or 0.0) > 0 else 1,
+            if max_price is not None:
+                try:
+                    cost_dec = Decimal(str(row.get("cost")))
+                except InvalidOperation:
+                    continue
+                if cost_dec > max_price:
+                    continue
+            matched.append(row)
+
+        def _rank(item: Mapping[str, Any]) -> tuple[int, int, float, float, int]:
+            key = self._route_key(str(item.get("country") or ""), str(item.get("operator") or ""))
+            fails, until = cooldowns.get(key, (0, 0.0))
+            is_cooling = 1 if until > now else 0
+            eff_rate = _effective_rate(item)
+            return (
+                is_cooling,
+                fails,
+                -eff_rate,
                 float(item.get("cost") or 0.0),
-                -float(item.get("rate") or 0.0),
                 -int(item.get("count") or 0),
             )
-        )
+
+        matched.sort(key=_rank)
         return [
             (str(item["country"]), str(item["operator"]), float(item["cost"]))
             for item in matched
@@ -447,6 +628,56 @@ class FiveSimSmsAdapter:
             raise self._provider_error("5sim buy/activation 返回了无效的 id 或 phone")
         return activation_id, phone, price, used_country, used_operator
 
+    def _buy_manual(
+        self,
+        http: Any,
+        *,
+        countries: list[str],
+        operator: str,
+        product: str,
+    ) -> tuple[str, str, str, str, str]:
+        """手动指定模式：严格按用户配置的国家与运营商下单，不做自动跨运营商替换。"""
+
+        last_no_numbers: Exception | None = None
+        for target_country in countries:
+            if self._max_price is not None and target_country != "any" and operator != "any":
+                try:
+                    rows = self.get_prices(http, country=target_country, product=product, use_cache=True)
+                    matched = [
+                        row
+                        for row in rows
+                        if str(row.get("operator") or "") == operator
+                    ]
+                    if matched:
+                        row = matched[0]
+                        if int(row.get("count") or 0) <= 0:
+                            last_no_numbers = self._no_numbers_error(
+                                f"5sim 手动号段暂无库存（{target_country}/{operator}）"
+                            )
+                            continue
+                        if Decimal(str(row.get("cost"))) > self._max_price:
+                            last_no_numbers = self._no_numbers_error(
+                                f"5sim 手动号段价格 {row.get('cost')} 超出上限 {self._max_price}（{target_country}/{operator}）"
+                            )
+                            continue
+                except Exception:
+                    pass
+
+            try:
+                return self._buy_once(
+                    http,
+                    country=target_country,
+                    operator=operator,
+                    product=product,
+                )
+            except self._no_numbers_error as exc:
+                last_no_numbers = exc
+                continue
+
+        if last_no_numbers is not None:
+            raise last_no_numbers
+        raise self._no_numbers_error("5sim 手动指定号段暂无可用号码")
+
     def buy_activation(
         self,
         http: Any,
@@ -459,40 +690,62 @@ class FiveSimSmsAdapter:
         op = _normalize_operator(operator) if operator else self._operator
         prod = _normalize_product(product) if product else self._product
 
+        if self._selection_mode == "manual":
+            return self._buy_manual(
+                http,
+                countries=countries,
+                operator=op,
+                product=prod,
+            )
+
         last_no_numbers: Exception | None = None
         for target_country in countries:
-            if self._max_price is not None:
+            need_catalog = self._max_price is not None or target_country == "any" or op == "any"
+            if need_catalog:
+                catalog_ok = False
+                candidates: list[tuple[str, str, float]] = []
                 try:
-                    candidates = self._select_candidates_within_budget(
+                    candidates = self._select_auto_candidates(
                         http,
                         country=target_country,
                         operator=op,
                         product=prod,
                         max_price=self._max_price,
                     )
-                except Exception as exc:
-                    if isinstance(exc, (self._no_balance_error, self._provider_error)):
-                        # 公开价格接口偶发波动时，不阻断余额/鉴权错误以外的兜底尝试
-                        candidates = []
-                    else:
-                        candidates = []
-                if not candidates:
+                    catalog_ok = True
+                except Exception:
+                    catalog_ok = False
+
+                if catalog_ok:
+                    if not candidates:
+                        budget_tip = f"最高价 {self._max_price} 内" if self._max_price is not None else ""
+                        last_no_numbers = self._no_numbers_error(
+                            f"5sim 暂无符合条件的{budget_tip}可用号码（country={target_country}）"
+                        )
+                        continue
+                    for cand_country, cand_op, _cand_cost in candidates[:12]:
+                        try:
+                            return self._buy_once(
+                                http,
+                                country=cand_country,
+                                operator=cand_op,
+                                product=prod,
+                            )
+                        except self._no_numbers_error as exc:
+                            self.record_route_outcome(
+                                cand_country,
+                                cand_op,
+                                ok=False,
+                                cooldown_seconds=_ROUTE_OOS_COOLDOWN_SECONDS,
+                            )
+                            last_no_numbers = exc
+                            continue
+                    continue
+                if self._max_price is not None:
                     last_no_numbers = self._no_numbers_error(
-                        f"5sim 暂无符合最高价 {self._max_price} 的可用号码（country={target_country}）"
+                        f"5sim 价格接口不可用，已阻止在未校验最高价 {self._max_price} 的情况下购号"
                     )
                     continue
-                for cand_country, cand_op, _cand_cost in candidates[:8]:
-                    try:
-                        return self._buy_once(
-                            http,
-                            country=cand_country,
-                            operator=cand_op,
-                            product=prod,
-                        )
-                    except self._no_numbers_error as exc:
-                        last_no_numbers = exc
-                        continue
-                continue
 
             try:
                 return self._buy_once(
@@ -541,6 +794,21 @@ class _RuntimeFiveSimCoordinator:
     def __init__(self, module: Any, adapter: FiveSimSmsAdapter) -> None:
         self.module = module
         self.adapter = adapter
+        self._lock = threading.RLock()
+        self._activation_routes: dict[str, tuple[str, str]] = {}
+
+    def _remember_route(self, activation_id: Any, country: str, operator: str) -> None:
+        key = str(activation_id or "").strip()
+        if key:
+            with self._lock:
+                self._activation_routes[key] = (country, operator)
+
+    def _pop_route(self, activation_id: Any) -> tuple[str, str] | None:
+        key = str(activation_id or "").strip()
+        if not key:
+            return None
+        with self._lock:
+            return self._activation_routes.pop(key, None)
 
     def request_dispatch(self, http: Any, params: Mapping[str, Any]) -> str:
         action = str(params.get("action") or "").strip()
@@ -549,9 +817,15 @@ class _RuntimeFiveSimCoordinator:
         if action == "setStatus":
             status = str(params.get("status") or "").strip()
             if status == "8":
+                route = self._pop_route(params.get("id"))
+                if route is not None:
+                    self.adapter.record_route_outcome(route[0], route[1], ok=False)
                 self.adapter.cancel_order(http, params.get("id"))
                 return "ACCESS_CANCEL"
             if status == "6":
+                route = self._pop_route(params.get("id"))
+                if route is not None:
+                    self.adapter.record_route_outcome(route[0], route[1], ok=True)
                 self.adapter.finish_order(http, params.get("id"))
                 return "ACCESS_ACTIVATION"
             return "ACCESS_READY"
@@ -566,17 +840,19 @@ class _RuntimeFiveSimCoordinator:
                 country=country,
                 product=service,
             )
+            self._remember_route(activation_id, used_country, used_operator)
             acquired = getattr(self.module, "_ACQUIRED_AT", None)
             if isinstance(acquired, dict):
                 acquired[activation_id] = time.time()
             logger = getattr(self.module, "logger", None)
             if logger is not None:
                 logger.info(
-                    "[SMS:5sim] acquired country=%s price=%s action=buy-activation activation_id=%s operator=%s",
+                    "[SMS:5sim] acquired country=%s price=%s action=buy-activation activation_id=%s operator=%s mode=%s",
                     used_country,
                     price,
                     activation_id,
                     used_operator,
+                    self.adapter._selection_mode,
                 )
             return activation_id, phone
         finally:
@@ -597,6 +873,9 @@ class _RuntimeFiveSimCoordinator:
         return "ACCESS_READY"
 
     def complete(self, activation_id: Any, http: Any = None) -> None:
+        route = self._pop_route(activation_id)
+        if route is not None:
+            self.adapter.record_route_outcome(route[0], route[1], ok=True)
         client = http or self.module._http()
         own_client = client is not http
         try:
@@ -620,6 +899,11 @@ class _RuntimeFiveSimCoordinator:
                     pass
 
     def cancel(self, activation_id: Any, http: Any = None, background: bool = True) -> None:
+        route = self._pop_route(activation_id)
+        if route is not None:
+            # 立刻同步降权冷却，确保紧接着的换号重试立即切换到下一个高成功率号段
+            self.adapter.record_route_outcome(route[0], route[1], ok=False)
+
         def do_cancel() -> None:
             client = http if (not background and http is not None) else self.module._http()
             own_client = client is not http
@@ -694,8 +978,9 @@ def install_5sim_sms_patch(sms_provider: ModuleType | Any) -> FiveSimSmsPatch:
     logger = getattr(sms_provider, "logger", None)
     if logger is not None:
         logger.info(
-            "[SMS:5sim] API transport=%s country=%s operator=%s product=%s max_price=%s",
+            "[SMS:5sim] API transport=%s mode=%s country=%s operator=%s product=%s max_price=%s",
             "proxy" if adapter._proxy_url else "direct",
+            adapter._selection_mode,
             ",".join(adapter._countries),
             adapter._operator,
             adapter._product,
@@ -738,6 +1023,7 @@ __all__ = [
     "FIVESIM_DEFAULT_COUNTRY",
     "FIVESIM_DEFAULT_OPERATOR",
     "FIVESIM_DEFAULT_PRODUCT",
+    "FIVESIM_DEFAULT_SELECTION_MODE",
     "FiveSimNoBalanceError",
     "FiveSimNoNumbersError",
     "FiveSimSmsAdapter",
@@ -745,4 +1031,5 @@ __all__ = [
     "FiveSimSmsPatch",
     "flatten_5sim_prices",
     "install_5sim_sms_patch",
+    "sort_5sim_offers",
 ]

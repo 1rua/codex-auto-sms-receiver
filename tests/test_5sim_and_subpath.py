@@ -203,7 +203,9 @@ def test_5sim_adapter_plain_text_errors_and_country_fallback():
     with pytest.raises(FiveSimSmsError, match="API Key 无效"):
         adapter.buy_activation(http_unauth, country="england")
 
-    http_oos = _Fake5simHttp(buy_responses=[_FakeResp(200, "no free phones")])
+    http_oos = _Fake5simHttp(
+        buy_responses=[_FakeResp(200, "no free phones"), _FakeResp(200, "no free phones")]
+    )
     with pytest.raises(FiveSimNoNumbersError):
         adapter.buy_activation(http_oos, country="england")
 
@@ -354,6 +356,8 @@ def test_subpath_reverse_proxy_auth_and_base_path_rendering(tmp_path: Path, monk
     html_prefixed = index_with_prefix.get_data(as_text=True)
     assert 'const BASE_PATH="/codex-auto-sms-receiver"' in html_prefixed
     assert 'id="selectProvider5sim"' in html_prefixed
+    assert 'id="fivesimSelectionMode"' in html_prefixed
+    assert 'id="query5simAllPrices"' in html_prefixed
 
     index_root = client.get("/")
     assert index_root.status_code == 200
@@ -380,3 +384,144 @@ def test_subpath_reverse_proxy_auth_and_base_path_rendering(tmp_path: Path, monk
     )
     assert reveal_5sim.status_code == 200
     assert reveal_5sim.get_json()["credential"] == "my-5sim-token"
+
+
+def test_5sim_auto_mode_prefers_high_rate_and_rotates_after_cancel(tmp_path: Path, monkeypatch):
+    cooldown_file = tmp_path / "fivesim-cooldown.json"
+    monkeypatch.setenv("FIVESIM_API_KEY", "test-5sim-jwt")
+    monkeypatch.setenv("FIVESIM_SELECTION_MODE", "auto")
+    monkeypatch.setenv("FIVESIM_COUNTRY", "any")
+    monkeypatch.setenv("FIVESIM_OPERATOR", "any")
+    monkeypatch.setenv("FIVESIM_PRODUCT", "openai")
+    monkeypatch.setenv("FIVESIM_MAX_PRICE", "0.20")
+    monkeypatch.setenv("FIVESIM_COOLDOWN_FILE", str(cooldown_file))
+
+    price_payload = {
+        "openai": {
+            "england": {
+                "virtual51": {"cost": 0.0609, "count": 65000, "rate": 2.44, "rate24": 1.08},
+                "virtual66": {"cost": 0.1250, "count": 7700, "rate": 27.64, "rate24": 38.80},
+            },
+            "poland": {
+                "virtual58": {"cost": 0.0720, "count": 40, "rate": 26.92, "rate24": 69.57},
+            },
+        }
+    }
+    buy_responses = [
+        _FakeResp(
+            200,
+            {
+                "id": 1001,
+                "phone": "+48500111222",
+                "operator": "virtual58",
+                "product": "openai",
+                "price": 0.072,
+                "status": "RECEIVED",
+                "country": "poland",
+            },
+        ),
+        _FakeResp(
+            200,
+            {
+                "id": 1002,
+                "phone": "+447700900111",
+                "operator": "virtual66",
+                "product": "openai",
+                "price": 0.125,
+                "status": "RECEIVED",
+                "country": "england",
+            },
+        ),
+    ]
+    http = _Fake5simHttp(buy_responses=buy_responses, price_payload=price_payload)
+    fake_mod = SimpleNamespace(
+        SmsProviderError=RuntimeError,
+        SmsNoNumbersError=RuntimeError,
+        SmsNoBalanceError=RuntimeError,
+        _ACQUIRED_AT={},
+        _http=lambda: http,
+        _request_grizzly=lambda *a, **kw: "ORIGINAL",
+        acquire_number=lambda *a, **kw: ("orig", "0"),
+        set_status=lambda *a, **kw: "ORIG",
+        complete=lambda *a, **kw: None,
+        cancel=lambda *a, **kw: None,
+        logger=None,
+    )
+    patch = install_5sim_sms_patch(fake_mod)
+    try:
+        # 第一次应优先挑选综合成功率最高的 poland/virtual58，而非最便宜但成功率极低的 england/virtual51
+        aid1, _phone1 = fake_mod.acquire_number()
+        assert aid1 == "1001"
+        buy_urls = [c[0] for c in http.calls if "/user/buy/activation/" in c[0]]
+        assert buy_urls[0].endswith("/user/buy/activation/poland/virtual58/openai")
+
+        # 模拟 OpenAI 拒发取消后，立刻降权冷却 poland/virtual58
+        fake_mod.cancel(aid1, http=http, background=False)
+
+        # 第二次重试应自动轮换到次优高成功率的 england/virtual66
+        aid2, _phone2 = fake_mod.acquire_number()
+        assert aid2 == "1002"
+        buy_urls = [c[0] for c in http.calls if "/user/buy/activation/" in c[0]]
+        assert buy_urls[1].endswith("/user/buy/activation/england/virtual66/openai")
+    finally:
+        patch.restore()
+
+
+def test_5sim_manual_mode_locks_country_operator_and_respects_max_price(tmp_path: Path):
+    price_payload = {
+        "england": {
+            "openai": {
+                "virtual66": {"cost": 0.1250, "count": 500, "rate": 28.0, "rate24": 39.0},
+                "virtual51": {"cost": 0.0609, "count": 65000, "rate": 2.4, "rate24": 1.0},
+            }
+        }
+    }
+    http = _Fake5simHttp(price_payload=price_payload)
+    adapter = FiveSimSmsAdapter(
+        "test-5sim-jwt",
+        country="england",
+        operator="virtual66",
+        product="openai",
+        max_price="0.15",
+        selection_mode="manual",
+        proxy_url="",
+        cooldown_file=tmp_path / "cd.json",
+    )
+    aid, _phone, _price, _c, _op = adapter.buy_activation(http)
+    assert aid == "778899"
+    buy_urls = [c[0] for c in http.calls if "/user/buy/activation/" in c[0]]
+    assert buy_urls[0].endswith("/user/buy/activation/england/virtual66/openai")
+
+    # 手动模式下如果锁定号段超价，应直接报无可用号码而不漂移到更便宜的 virtual51
+    adapter_low_cap = FiveSimSmsAdapter(
+        "test-5sim-jwt",
+        country="england",
+        operator="virtual66",
+        product="openai",
+        max_price="0.10",
+        selection_mode="manual",
+        proxy_url="",
+        cooldown_file=tmp_path / "cd.json",
+    )
+    with pytest.raises(FiveSimNoNumbersError, match="超出上限"):
+        adapter_low_cap.buy_activation(http)
+
+
+def test_sms_config_saves_and_validates_5sim_selection_mode(tmp_path: Path, monkeypatch):
+    monkeypatch.delenv("FIVESIM_SELECTION_MODE", raising=False)
+    store = SmsConfigStore(tmp_path / ".env")
+    snap = store.save(
+        {
+            "provider": "5sim",
+            "fivesim_selection_mode": "manual",
+            "fivesim_country": "england",
+            "fivesim_operator": "virtual66",
+            "fivesim_product": "openai",
+            "fivesim_credential": "jwt-manual",
+        }
+    )
+    assert snap["fivesim_selection_mode"] == "manual"
+    assert dotenv_values(tmp_path / ".env")["FIVESIM_SELECTION_MODE"] == "manual"
+
+    with pytest.raises(ValueError, match="5sim 选号模式"):
+        store.save({"provider": "5sim", "fivesim_selection_mode": "invalid_mode"})

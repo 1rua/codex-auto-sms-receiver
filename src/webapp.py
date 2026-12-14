@@ -1028,7 +1028,7 @@ def create_app(
 
     @app.get("/api/5sim/balance")
     def get_5sim_balance():
-        from .fivesim_sms import FiveSimSmsAdapter, FiveSimSmsError
+        from .fivesim_sms import FiveSimSmsAdapter, FiveSimSmsError, sort_5sim_offers
 
         api_key = sms_config_store.reveal_credential("5sim")
         if not api_key:
@@ -1037,12 +1037,19 @@ def create_app(
         country = str(request.args.get("country") or cfg.get("fivesim_country") or "any").strip().lower() or "any"
         operator = str(request.args.get("operator") or cfg.get("fivesim_operator") or "any").strip().lower() or "any"
         product = str(request.args.get("product") or cfg.get("fivesim_product") or "openai").strip().lower() or "openai"
+        max_price_raw = str(request.args.get("max_price") or cfg.get("fivesim_max_price") or "").strip()
+        sort_by = str(request.args.get("sort") or "rate").strip().lower()
+        try:
+            max_price_num = float(max_price_raw) if max_price_raw else None
+        except ValueError:
+            max_price_num = None
         adapter = FiveSimSmsAdapter(
             api_key,
             country=country,
             operator=operator,
             product=product,
-            max_price=cfg.get("fivesim_max_price") or None,
+            max_price=max_price_raw or None,
+            selection_mode=str(cfg.get("fivesim_selection_mode") or "auto"),
             proxy_url=str(cfg.get("proxy_pool") or ""),
         )
         import requests as _requests
@@ -1062,8 +1069,9 @@ def create_app(
                 in_stock = [row for row in rows if int(row.get("count") or 0) > 0]
                 if operator != "any":
                     in_stock = [row for row in in_stock if str(row.get("operator") or "") == operator]
-                in_stock.sort(key=lambda item: (float(item.get("cost") or 0.0), -float(item.get("rate") or 0.0)))
-                offers = in_stock[:30]
+                if max_price_num is not None and max_price_num > 0:
+                    in_stock = [row for row in in_stock if float(row.get("cost") or 0.0) <= max_price_num]
+                offers = sort_5sim_offers(in_stock, sort_by=sort_by)[:40]
             except Exception:
                 offers = []
         except FiveSimSmsError as exc:
@@ -1094,13 +1102,14 @@ def create_app(
 
     @app.get("/api/5sim/prices")
     def get_5sim_prices():
-        from .fivesim_sms import FiveSimSmsAdapter, FiveSimSmsError
+        from .fivesim_sms import FiveSimSmsAdapter, FiveSimSmsError, sort_5sim_offers
 
         cfg = sms_config_store.snapshot()
         country = str(request.args.get("country") or cfg.get("fivesim_country") or "any").strip().lower() or "any"
         operator = str(request.args.get("operator") or cfg.get("fivesim_operator") or "any").strip().lower() or "any"
         product = str(request.args.get("product") or cfg.get("fivesim_product") or "openai").strip().lower() or "openai"
         max_price_raw = str(request.args.get("max_price") or cfg.get("fivesim_max_price") or "").strip()
+        sort_by = str(request.args.get("sort") or "rate").strip().lower()
         try:
             max_price_num = float(max_price_raw) if max_price_raw else None
         except ValueError:
@@ -1128,7 +1137,7 @@ def create_app(
                 filtered = [row for row in filtered if str(row.get("operator") or "") == operator]
             if max_price_num is not None and max_price_num > 0:
                 filtered = [row for row in filtered if float(row.get("cost") or 0.0) <= max_price_num]
-            filtered.sort(key=lambda item: (float(item.get("cost") or 0.0), -float(item.get("rate") or 0.0)))
+            filtered = sort_5sim_offers(filtered, sort_by=sort_by)
         except FiveSimSmsError as exc:
             return jsonify({"ok": False, "error": str(exc)}), 502
         except Exception as exc:
@@ -1145,6 +1154,7 @@ def create_app(
                 "country": country,
                 "operator": operator,
                 "product": product,
+                "sort": sort_by,
                 "total": len(filtered),
                 "offers": filtered[:60],
             }
