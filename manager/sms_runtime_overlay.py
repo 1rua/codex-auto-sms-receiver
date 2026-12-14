@@ -408,6 +408,8 @@ def _provider_display_name(provider_name: str = "") -> str:
     lowered = str(provider_name or "").strip().lower()
     if "getatext" in lowered:
         return "Getatext"
+    if "5sim" in lowered or "fivesim" in lowered:
+        return "5sim"
     return "HeroSMS"
 
 
@@ -619,10 +621,11 @@ def _managed_phone_verification(module: Any, session: Any) -> None:
                 )
                 activation_id = None
                 if (
-                    active_provider_name == "getatext"
+                    active_provider_name in {"getatext", "5sim"}
                     and not hero_fallback_used
                     and _hero_no_numbers_fallback_enabled()
                 ):
+                    source_label = _provider_display_name(active_provider_name)
                     countries, max_price = _hero_fallback_countries_and_price()
                     active_provider = _HeroFallbackProvider(
                         provider,
@@ -637,7 +640,8 @@ def _managed_phone_verification(module: Any, session: Any) -> None:
                     hero_fallback_used = True
                     attempt = max(0, attempt - 1)
                     module.logger.warning(
-                        "[Codex] Getatext 暂无可用号码，自动无缝回退 HeroSMS（countries=%s max_price=%s）",
+                        "[Codex] %s 暂无可用号码，自动无缝回退 HeroSMS（countries=%s max_price=%s）",
+                        source_label,
                         ",".join(countries),
                         max_price,
                     )
@@ -678,10 +682,11 @@ def _managed_phone_verification(module: Any, session: Any) -> None:
                 failure = classify_provider_failure(str(exc))
                 if (
                     failure is SmsFailure.NO_NUMBERS
-                    and active_provider_name == "getatext"
+                    and active_provider_name in {"getatext", "5sim"}
                     and not hero_fallback_used
                     and _hero_no_numbers_fallback_enabled()
                 ):
+                    source_label = _provider_display_name(active_provider_name)
                     countries, max_price = _hero_fallback_countries_and_price()
                     active_provider = _HeroFallbackProvider(
                         provider,
@@ -696,7 +701,8 @@ def _managed_phone_verification(module: Any, session: Any) -> None:
                     hero_fallback_used = True
                     attempt = max(0, attempt - 1)
                     module.logger.warning(
-                        "[Codex] Getatext 暂无可用号码，自动无缝回退 HeroSMS（countries=%s max_price=%s）",
+                        "[Codex] %s 暂无可用号码，自动无缝回退 HeroSMS（countries=%s max_price=%s）",
+                        source_label,
                         ",".join(countries),
                         max_price,
                     )

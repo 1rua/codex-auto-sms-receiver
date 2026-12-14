@@ -71,7 +71,8 @@
 
     setStatus("正在保存到本机凭证库…");
     try {
-      const response = await fetch("/api/manager/credentials/import", {
+      const basePath = typeof window.__BASE_PATH__ === "string" ? window.__BASE_PATH__.replace(/\/+$/, "") : "";
+      const response = await fetch(`${basePath}/api/manager/credentials/import`, {
         method: "POST",
         credentials: "same-origin",
         headers: { "Content-Type": "application/json" },

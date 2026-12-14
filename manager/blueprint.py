@@ -5,7 +5,7 @@ import threading
 import time
 from pathlib import Path
 
-from flask import Blueprint, Response, jsonify, render_template, request, send_from_directory
+from flask import Blueprint, Response, jsonify, render_template, request, send_from_directory, url_for
 
 from src.settings import Settings
 
@@ -13,8 +13,9 @@ from .credential_import import CredentialImportError, import_codex_documents
 from .upstream_sync import GitHubClient, SyncError, check_updates, load_lock
 
 
+import json
+
 MAX_MANAGER_IMPORT_BYTES = 5 * 1024 * 1024
-BRIDGE_TAG = '<script src="/manager-static/converter_bridge.js"></script>'
 
 
 def create_manager_blueprint(settings: Settings, *, github_client=None) -> Blueprint:
@@ -80,7 +81,13 @@ def create_manager_blueprint(settings: Settings, *, github_client=None) -> Bluep
         if len(markers) != 1:
             return Response("本地转换器页面缺少唯一注入点", status=500, content_type="text/plain; charset=utf-8")
         marker = markers[0]
-        body = source[: marker.start()] + BRIDGE_TAG + source[marker.start() :]
+        base_path = str(request.script_root or "").rstrip("/")
+        script_src = url_for("manager.static", filename="converter_bridge.js")
+        bridge_tag = (
+            f"<script>window.__BASE_PATH__={json.dumps(base_path)};</script>"
+            f'<script src="{script_src}"></script>'
+        )
+        body = source[: marker.start()] + bridge_tag + source[marker.start() :]
         return Response(body, content_type="text/html; charset=utf-8")
 
     @blueprint.get("/tools/session-converter/<path:asset_path>")

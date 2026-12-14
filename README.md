@@ -43,7 +43,7 @@ flowchart LR
 
 | 模块 | 核心能力 |
 | --- | --- |
-| **📱 双接码平台 + 分国独立限价** | 同时支持 **HeroSMS**（最多 10 国拖拽优先队列，**支持每个国家单独设置价格上限**，如西班牙 `≤$0.10` → 泰国 `≤$0.13`）与 **Getatext**；Getatext 缺货时同会话无缝回退 HeroSMS；顶部实时展示双平台余额并支持低余额预警。 |
+| **📱 三接码平台 + 分国独立限价** | 同时支持 **HeroSMS**（最多 10 国拖拽优先队列，**支持每个国家单独设置价格上限**，如西班牙 `≤$0.10` → 泰国 `≤$0.13`）、**Getatext** 与 **5sim**（支持 `https://5sim.net/docs` v1 REST API、多国/运营商/限价择优购号）；Getatext / 5sim 缺货时同会话无缝回退 HeroSMS；顶部实时展示多平台余额并支持低余额预警。 |
 | **🛡️ 409 闭环兜底 + 限流冷却** | 默认走高性能 `protocol` 协议直连；遇 OpenAI `409 (session_invalid)` 时自动退化至 **CloakBrowser 反指纹浏览器** 补跑（严格单槽并发 1，防撑爆内存）；遇 `phone_rate_limited` 可一键加入后台 **15 分钟冷却重跑队列**，关掉网页也会按时自动执行。 |
 | **🔗 内置两跳链式代理引擎** | 纯 Python `asyncio` 内置转发器，**无需 SSH 或外部脚本**：直接在 WebUI 配置「第一跳中转（Clash / Mihomo）」+「第二跳住宅代理（支持 `host:port:user:pass` 等常见格式）」，一键启动并自动写入 `PROXY_POOL`；配合可视化代理卡片、并发测活（延迟 + 出口 IP）与一键踢废。 |
 | **⚡ 千级账号级性能优化** | 服务端内存指纹缓存 + `ETag / 304 Not Modified`（无变更零重算、零流量）；首页 HTML 预渲染与预压缩缓存；日志按文件 `(mtime, size)` 增量解析；前端定时轮询切换至轻量 `/api/status` + 服务端分页 `/api/accounts` + **单行 DOM 原地局部更新**，运行中零闪烁。 |
@@ -161,13 +161,19 @@ WebUI 支持 **「自动识别」** 混合粘贴，也可手动指定来源：
 | --- | --- | --- | --- |
 | **服务与安全** | `WEBUI_HOST` / `WEBUI_PORT` | 监听地址与端口 | `127.0.0.1` / `5015` |
 | | `WEBUI_AUTH_CODE` | 管理员登录密码（监听 `0.0.0.0` 时强烈建议设置） | 空 |
-| **接码平台** | `SMS_PROVIDER` | 主接码平台：`hero` 或 `getatext` | `hero` |
+| | `WEBUI_BASE_PATH` | 子路径反向代理前缀（如 `/codex-auto-sms-receiver`） | 空 |
+| **接码平台** | `SMS_PROVIDER` | 主接码平台：`hero`、`getatext` 或 `5sim` | `hero` |
 | | `HERO_SMS_API_KEY` | HeroSMS API Key | 空 |
 | | `HERO_SMS_COUNTRIES` | 国家 ID 优先队列（最多 10 个，如 `56,52`） | `33` |
 | | `HERO_SMS_COUNTRY_MAX_PRICES` | 按国家独立限价（如 `56:0.10,52:0.13`） | 空 |
 | | `HERO_SMS_MAX_PRICE` | 全局单号最高价（未设分国限价时生效） | `0.11` |
 | | `GETATEXT_API_KEY` | Getatext API Key | 空 |
-| | `SMS_FALLBACK_HERO_ON_NO_NUMBERS` | Getatext 缺货时自动无缝回退 HeroSMS（`1`/`0`） | `1` |
+| | `FIVESIM_API_KEY` | 5sim API Key（Bearer Token） | 空 |
+| | `FIVESIM_COUNTRY` | 5sim 国家队列（支持逗号分隔或 `any`） | `any` |
+| | `FIVESIM_OPERATOR` | 5sim 运营商（如 `any`、`virtual51`） | `any` |
+| | `FIVESIM_PRODUCT` | 5sim 产品代码 | `openai` |
+| | `FIVESIM_MAX_PRICE` | 5sim 单号最高价上限（留空不限） | 空 |
+| | `SMS_FALLBACK_HERO_ON_NO_NUMBERS` | Getatext / 5sim 缺货时自动无缝回退 HeroSMS（`1`/`0`） | `1` |
 | **驱动与兜底** | `CODEX_OAUTH_DRIVER` | OAuth 驱动：`protocol` / `cloak` / `roxy` | `protocol` |
 | | `AUTO_CLOAK_FALLBACK_ON_409` | 遇 409 自动降级 CloakBrowser 兜底（`1`/`0`） | `1` |
 | | `CLOAK_HEADLESS` / `CLOAK_LICENSE_KEY` | CloakBrowser 无头开关 / 可选商业授权 Key | `1` / 空 |

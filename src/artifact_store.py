@@ -138,7 +138,7 @@ _TIMELINE_LEVEL_FILTERS = {"important", "all", "problem", "warn", "info"}
 _ACCOUNT_LOG_NAME = re.compile(r"^codex-(?P<account_id>[0-9a-f]{24})-", re.IGNORECASE)
 
 _SMS_ACQUIRED = re.compile(
-    r"^\[SMS:(?:Hero|Getatext)\]\s+acquired\s+country=(?P<country>[A-Za-z0-9]{1,5})\s+"
+    r"^\[SMS:(?:Hero|Getatext|5sim)\]\s+acquired\s+country=(?P<country>[A-Za-z0-9_-]{1,32})\s+"
     r"price=(?P<price>auto|\d{1,12}(?:\.\d{1,8})?)\s+"
     r"action=(?P<action>[A-Za-z0-9_-]{1,32})\s+activation_id=(?P<activation>[^,\s]{1,256})",
     re.IGNORECASE,
@@ -490,7 +490,14 @@ def _parse_sms_log(text: str, *, relative: str) -> tuple[list[dict[str, Any]], i
                 _set_sms_status(active, "verified", timestamp)
             continue
 
-        if body.casefold().startswith("[sms:hero] cancel failed"):
+        if any(
+            body.casefold().startswith(prefix)
+            for prefix in (
+                "[sms:hero] cancel failed",
+                "[sms:getatext] cancel failed",
+                "[sms:5sim] cancel failed",
+            )
+        ):
             cancel_errors += 1
 
     return rows, cancel_errors
@@ -537,7 +544,7 @@ def _timeline_stage(body: str, category: str) -> str:
     lowered = str(body or "").casefold()
     if category == "system":
         return "系统"
-    if "[sms:hero]" in lowered or any(
+    if any(tag in lowered for tag in ("[sms:hero]", "[sms:getatext]", "[sms:5sim]")) or any(
         marker in lowered
         for marker in ("手机验证", "手机号验证", "短信已发送", "add-phone", "phone-otp")
     ):
@@ -587,12 +594,12 @@ def _timeline_summary(body: str) -> str:
     if "等待邮箱 otp" in lowered or ("已提交邮箱" in detail and "otp" in lowered):
         return "等待邮箱验证码"
     if "acquired country=" in lowered:
-        matched = re.search(r"country=(\d+).*?price=([^\s]+)", detail, re.IGNORECASE)
+        matched = re.search(r"country=([^\s]+).*?price=([^\s]+)", detail, re.IGNORECASE)
         if matched:
             return f"已获取号码（国家 {matched.group(1)}，价格 {matched.group(2)}）"
-        return "已获取 Hero SMS 号码"
+        return "已获取接码号码"
     if "trying country=" in lowered:
-        return "正在购买 Hero SMS 号码"
+        return "正在购买接码号码"
     if "成功：" in detail:
         return "OAuth 登录成功，凭证已保存"
     if "失败：" in detail:

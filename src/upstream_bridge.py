@@ -7,6 +7,7 @@ from typing import Callable
 
 from dotenv import dotenv_values
 
+from .fivesim_sms import install_5sim_sms_patch
 from .getatext_sms import install_getatext_sms_patch
 from .hero_sms import install_hero_sms_patch
 from .settings import Settings
@@ -51,11 +52,16 @@ def _load_runtime_environment(settings: Settings, *, force_sms_provider: str = "
         os.getenv("CODEX_OAUTH_DRIVER", "protocol") or "protocol"
     ).strip().lower()
     override = str(force_sms_provider or os.getenv("CODEX_FORCE_SMS_PROVIDER", "") or "").strip().lower()
-    provider = override if override in {"hero", "getatext"} else str(os.getenv("SMS_PROVIDER", "hero") or "hero").strip().lower()
+    provider = override if override in {"hero", "getatext", "5sim"} else str(os.getenv("SMS_PROVIDER", "hero") or "hero").strip().lower()
     if provider == "getatext":
         os.environ["SMS_PROVIDER"] = "getatext"
         os.environ["SMS_SERVICE"] = str(
             os.getenv("GETATEXT_SERVICE", "chatgpt") or "chatgpt"
+        ).strip().lower()
+    elif provider == "5sim":
+        os.environ["SMS_PROVIDER"] = "5sim"
+        os.environ["SMS_SERVICE"] = str(
+            os.getenv("FIVESIM_PRODUCT", "openai") or "openai"
         ).strip().lower()
     else:
         os.environ["SMS_PROVIDER"] = "hero"
@@ -265,6 +271,10 @@ def run_codex_only(
                 sms_patch = install_getatext_sms_patch(sms_provider)
                 if sms_patch is None:
                     raise RuntimeError("Getatext 适配器安装失败")
+            elif active_provider == "5sim":
+                sms_patch = install_5sim_sms_patch(sms_provider)
+                if sms_patch is None:
+                    raise RuntimeError("5sim 适配器安装失败")
             else:
                 sms_patch = install_hero_sms_patch(sms_provider)
                 if sms_patch is None:

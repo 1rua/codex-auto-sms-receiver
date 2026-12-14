@@ -20,6 +20,7 @@ from pathlib import Path
 from urllib.parse import urlsplit
 
 from flask import Flask, jsonify, redirect, render_template, request, send_file, session, url_for
+from werkzeug.middleware.proxy_fix import ProxyFix
 
 from .artifact_store import ArtifactStore, _redact_log_text
 from .codex_quota import (
@@ -33,6 +34,32 @@ from .hero_pricing import HeroPricingClient, HeroPricingError, filter_price_tier
 from .mailbox_store import MailboxStore
 from .settings import Settings
 from .sms_config import SmsConfigStore, normalize_hero_countries, normalize_price
+
+
+def _normalize_base_path(value: str) -> str:
+    text = str(value or "").strip()
+    if not text or text == "/":
+        return ""
+    if not text.startswith("/"):
+        text = "/" + text
+    return text.rstrip("/")
+
+
+class _SubpathPrefixMiddleware:
+    """兼容未剥离路径前缀的反代场景，同时优先尊重 X-Forwarded-Prefix。"""
+
+    def __init__(self, wsgi_app, base_path: str):
+        self._app = wsgi_app
+        self._base_path = _normalize_base_path(base_path)
+
+    def __call__(self, environ, start_response):
+        if self._base_path and not environ.get("SCRIPT_NAME"):
+            path_info = str(environ.get("PATH_INFO") or "")
+            if path_info == self._base_path or path_info.startswith(self._base_path + "/"):
+                environ["SCRIPT_NAME"] = self._base_path
+                remainder = path_info[len(self._base_path) :]
+                environ["PATH_INFO"] = remainder if remainder.startswith("/") else ("/" + remainder if remainder else "/")
+        return self._app(environ, start_response)
 
 
 def _is_loopback_host(host: str) -> bool:
@@ -112,11 +139,28 @@ def create_app(
         if _is_loopback_host(settings.host):
             return True
         return bool(auth_code and session.get("webui_authenticated") is True)
+    def _configured_base_path() -> str:
+        env_val = str(os.getenv("WEBUI_BASE_PATH") or "").strip()
+        if env_val:
+            return _normalize_base_path(env_val)
+        env_file = Path(settings.project_root) / ".env"
+        if env_file.is_file():
+            try:
+                from dotenv import dotenv_values
+
+                return _normalize_base_path(str(dotenv_values(env_file).get("WEBUI_BASE_PATH") or ""))
+            except Exception:
+                return ""
+        return ""
+
+    configured_base_path = _configured_base_path()
     app = Flask(
         __name__,
         template_folder=str(settings.project_root / "templates"),
         static_folder=None,
     )
+    app.wsgi_app = _SubpathPrefixMiddleware(app.wsgi_app, configured_base_path)
+    app.wsgi_app = ProxyFix(app.wsgi_app, x_for=1, x_proto=1, x_host=1, x_prefix=1)
     session_secret = str(os.getenv("WEBUI_SESSION_SECRET") or "").strip()
     if not session_secret:
         secret_file = Path(settings.data_dir) / ".session_secret"
@@ -132,10 +176,15 @@ def create_app(
     app.secret_key = session_secret
     app.config.update(
         MAX_CONTENT_LENGTH=32 * 1024,
+        SESSION_COOKIE_NAME="codex_sms_session",
         SESSION_COOKIE_HTTPONLY=True,
         SESSION_COOKIE_SAMESITE="Lax",
         PERMANENT_SESSION_LIFETIME=timedelta(days=7),
     )
+
+    @app.context_processor
+    def _inject_base_path():
+        return {"base_path": str(request.script_root or "").rstrip("/")}
     mailbox_store = mailbox_store or MailboxStore(settings.data_dir)
     sms_config_store = sms_config_store or SmsConfigStore(settings.project_root / ".env")
     hero_catalog = hero_catalog or HeroCatalog()
@@ -370,11 +419,22 @@ def create_app(
                         response.headers["Vary"] = f"{vary}, Accept-Encoding"
         return response
 
+    def _current_base_path() -> str:
+        return str(request.script_root or "").rstrip("/")
+
     def _safe_next_url(candidate: str) -> str:
+        base = _current_base_path()
+        default_home = f"{base}/" if base else "/"
         text = str(candidate or "").strip()
-        if text.startswith("/") and not text.startswith("//"):
-            return text
-        return "/"
+        if not text or not text.startswith("/") or text.startswith("//"):
+            return default_home
+        if base:
+            if text == "/":
+                return default_home
+            if text == base or text.startswith(f"{base}/"):
+                return text
+            return f"{base}{text}"
+        return text
 
     @app.before_request
     def _require_admin_auth():
@@ -609,7 +669,8 @@ def create_app(
     @app.get("/")
     def index():
         tpl_path = Path(settings.project_root) / "templates" / "index.html"
-        sig = _path_sig(tpl_path)
+        base_path = _current_base_path()
+        sig = (_path_sig(tpl_path), base_path)
         with _index_cache_lock:
             if _index_cache["sig"] != sig or not _index_cache["html"]:
                 html = render_template("index.html")
@@ -965,6 +1026,130 @@ def create_app(
             }
         )
 
+    @app.get("/api/5sim/balance")
+    def get_5sim_balance():
+        from .fivesim_sms import FiveSimSmsAdapter, FiveSimSmsError
+
+        api_key = sms_config_store.reveal_credential("5sim")
+        if not api_key:
+            return jsonify({"ok": False, "error": "5sim API Key 尚未配置"}), 409
+        cfg = sms_config_store.snapshot()
+        country = str(request.args.get("country") or cfg.get("fivesim_country") or "any").strip().lower() or "any"
+        operator = str(request.args.get("operator") or cfg.get("fivesim_operator") or "any").strip().lower() or "any"
+        product = str(request.args.get("product") or cfg.get("fivesim_product") or "openai").strip().lower() or "openai"
+        adapter = FiveSimSmsAdapter(
+            api_key,
+            country=country,
+            operator=operator,
+            product=product,
+            max_price=cfg.get("fivesim_max_price") or None,
+            proxy_url=str(cfg.get("proxy_pool") or ""),
+        )
+        import requests as _requests
+
+        http = _requests.Session()
+        try:
+            profile = adapter.get_profile(http)
+            offers: list[dict[str, Any]] = []
+            try:
+                first_country = country.split(",")[0].strip() or "any"
+                rows = adapter.get_prices(
+                    http,
+                    country="" if first_country == "any" else first_country,
+                    product=product,
+                    use_cache=False,
+                )
+                in_stock = [row for row in rows if int(row.get("count") or 0) > 0]
+                if operator != "any":
+                    in_stock = [row for row in in_stock if str(row.get("operator") or "") == operator]
+                in_stock.sort(key=lambda item: (float(item.get("cost") or 0.0), -float(item.get("rate") or 0.0)))
+                offers = in_stock[:30]
+            except Exception:
+                offers = []
+        except FiveSimSmsError as exc:
+            return jsonify({"ok": False, "error": str(exc)}), 502
+        except Exception as exc:
+            return jsonify(
+                {"ok": False, "error": f"5sim 余额查询失败（{type(exc).__name__}）"}
+            ), 502
+        finally:
+            http.close()
+
+        balance_val = profile.get("balance")
+        frozen_val = profile.get("frozen_balance")
+        return jsonify(
+            {
+                "ok": True,
+                "provider": "5sim",
+                "balance": "" if balance_val is None else str(balance_val),
+                "frozen_balance": "" if frozen_val is None else str(frozen_val),
+                "rating": profile.get("rating"),
+                "email": str(profile.get("email") or ""),
+                "country": country,
+                "operator": operator,
+                "product": product,
+                "offers": offers,
+            }
+        )
+
+    @app.get("/api/5sim/prices")
+    def get_5sim_prices():
+        from .fivesim_sms import FiveSimSmsAdapter, FiveSimSmsError
+
+        cfg = sms_config_store.snapshot()
+        country = str(request.args.get("country") or cfg.get("fivesim_country") or "any").strip().lower() or "any"
+        operator = str(request.args.get("operator") or cfg.get("fivesim_operator") or "any").strip().lower() or "any"
+        product = str(request.args.get("product") or cfg.get("fivesim_product") or "openai").strip().lower() or "openai"
+        max_price_raw = str(request.args.get("max_price") or cfg.get("fivesim_max_price") or "").strip()
+        try:
+            max_price_num = float(max_price_raw) if max_price_raw else None
+        except ValueError:
+            max_price_num = None
+        adapter = FiveSimSmsAdapter(
+            "",
+            country=country,
+            operator=operator,
+            product=product,
+            proxy_url=str(cfg.get("proxy_pool") or ""),
+        )
+        import requests as _requests
+
+        http = _requests.Session()
+        try:
+            first_country = country.split(",")[0].strip() or "any"
+            rows = adapter.get_prices(
+                http,
+                country="" if first_country == "any" else first_country,
+                product=product,
+                use_cache=False,
+            )
+            filtered = [row for row in rows if int(row.get("count") or 0) > 0]
+            if operator != "any":
+                filtered = [row for row in filtered if str(row.get("operator") or "") == operator]
+            if max_price_num is not None and max_price_num > 0:
+                filtered = [row for row in filtered if float(row.get("cost") or 0.0) <= max_price_num]
+            filtered.sort(key=lambda item: (float(item.get("cost") or 0.0), -float(item.get("rate") or 0.0)))
+        except FiveSimSmsError as exc:
+            return jsonify({"ok": False, "error": str(exc)}), 502
+        except Exception as exc:
+            return jsonify(
+                {"ok": False, "error": f"5sim 价格查询失败（{type(exc).__name__}）"}
+            ), 502
+        finally:
+            http.close()
+
+        return jsonify(
+            {
+                "ok": True,
+                "provider": "5sim",
+                "country": country,
+                "operator": operator,
+                "product": product,
+                "total": len(filtered),
+                "offers": filtered[:60],
+            }
+        )
+
     @app.get("/api/system/self-check")
     def system_self_check():
         import email.utils
@@ -1031,7 +1216,11 @@ def create_app(
         sms_ready = bool(
             cfg.get("getatext_credential_configured")
             if provider == "getatext"
-            else (cfg.get("credential_configured") and cfg.get("countries"))
+            else (
+                cfg.get("fivesim_credential_configured")
+                if provider == "5sim"
+                else (cfg.get("credential_configured") and cfg.get("countries"))
+            )
         )
         return jsonify(
             {
@@ -2379,9 +2568,34 @@ def create_app(
             finally:
                 sess.close()
 
-        with ThreadPoolExecutor(max_workers=2) as pool:
+        def _query_5sim():
+            key = sms_config_store.reveal_credential("5sim")
+            if not key:
+                return {"configured": False, "balance": None, "error": ""}
+            import requests as _req
+            from .fivesim_sms import FiveSimSmsAdapter
+
+            sess = _req.Session()
+            try:
+                adapter = FiveSimSmsAdapter(
+                    key,
+                    country=str(cfg.get("fivesim_country") or "any"),
+                    operator=str(cfg.get("fivesim_operator") or "any"),
+                    product=str(cfg.get("fivesim_product") or "openai"),
+                    proxy_url=proxy_url,
+                )
+                profile = adapter.get_profile(sess)
+                bal = profile.get("balance")
+                return {"configured": True, "balance": str(bal) if bal is not None else None, "error": ""}
+            except Exception as exc:
+                return {"configured": True, "balance": None, "error": str(exc)[:100]}
+            finally:
+                sess.close()
+
+        with ThreadPoolExecutor(max_workers=3) as pool:
             f_gt = pool.submit(_query_getatext)
             f_hero = pool.submit(_query_hero)
+            f_5sim = pool.submit(_query_5sim)
             try:
                 gt_res = f_gt.result(timeout=10)
             except Exception as exc:
@@ -2390,7 +2604,11 @@ def create_app(
                 hero_res = f_hero.result(timeout=10)
             except Exception as exc:
                 hero_res = {"configured": True, "balance": None, "error": type(exc).__name__}
-        return jsonify({"ok": True, "getatext": gt_res, "hero": hero_res})
+            try:
+                fivesim_res = f_5sim.result(timeout=10)
+            except Exception as exc:
+                fivesim_res = {"configured": True, "balance": None, "error": type(exc).__name__}
+        return jsonify({"ok": True, "getatext": gt_res, "hero": hero_res, "5sim": fivesim_res, "fivesim": fivesim_res})
 
     from .routes_proxy import create_proxy_blueprint
     from .routes_sse import create_sse_blueprint
@@ -2559,13 +2777,15 @@ def create_app(
         data = request.get_json(silent=True) or {}
         if not isinstance(data, dict) or data.get("confirmed") is not True:
             return jsonify({"ok": False, "error": "必须明确确认显示凭证"}), 400
+        requested_provider = str(data.get("provider") or "hero").strip().lower() or "hero"
         try:
-            credential = sms_config_store.reveal_credential("hero")
+            credential = sms_config_store.reveal_credential(requested_provider)
         except ValueError as exc:
             return jsonify({"ok": False, "error": str(exc)}), 400
         if not credential:
-            return jsonify({"ok": False, "error": "Hero SMS 尚未保存 API Key"}), 404
-        return jsonify({"ok": True, "credential": credential})
+            label = {"getatext": "Getatext", "5sim": "5sim"}.get(requested_provider, "Hero SMS")
+            return jsonify({"ok": False, "error": f"{label} 尚未保存 API Key"}), 404
+        return jsonify({"ok": True, "provider": requested_provider, "credential": credential})
 
     @app.post("/api/accounts/selected/export")
     def export_selected_accounts():

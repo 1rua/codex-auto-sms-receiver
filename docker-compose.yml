@@ -1,0 +1,18 @@
+services:
+  codex-auto-sms-receiver:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: codex-auto-sms-receiver
+    restart: unless-stopped
+    env_file:
+      - .env
+    environment:
+      WEBUI_HOST: 0.0.0.0
+      WEBUI_PORT: 5015
+    ports:
+      - "127.0.0.1:5015:5015"
+    volumes:
+      - ./.env:/app/.env
+      - ./data:/app/data
+      - ./logs:/app/logs

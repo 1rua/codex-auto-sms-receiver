@@ -156,9 +156,29 @@ def classify_send_failure(
 
 def classify_provider_failure(message: str) -> SmsFailure:
     value = str(message or "").casefold()
-    if "no_numbers" in value or "numbers not found" in value:
+    if any(
+        marker in value
+        for marker in (
+            "no_numbers",
+            "numbers not found",
+            "no free phones",
+            "no product",
+            "暂无可用号码",
+            "暂无符合最高价",
+            "out of stock",
+        )
+    ):
         return SmsFailure.NO_NUMBERS
-    if "no_balance" in value or "not_enough_balance" in value:
+    if any(
+        marker in value
+        for marker in (
+            "no_balance",
+            "not_enough_balance",
+            "not enough user balance",
+            "not enough balance",
+            "余额不足",
+        )
+    ):
         return SmsFailure.NO_BALANCE
     if any(
         marker in value
@@ -171,6 +191,10 @@ def classify_provider_failure(message: str) -> SmsFailure:
             "empty api key",
             "missing api key",
             "invalid api key",
+            "api key 无效",
+            "bad token",
+            "invalid token",
+            "unauthorized",
         )
     ):
         return SmsFailure.BAD_KEY

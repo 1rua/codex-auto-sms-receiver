@@ -211,6 +211,12 @@ class SmsConfigStore:
         "GETATEXT_API_KEY",
         "GETATEXT_SERVICE",
         "GETATEXT_MAX_PRICE",
+        # 5sim settings.
+        "FIVESIM_API_KEY",
+        "FIVESIM_COUNTRY",
+        "FIVESIM_OPERATOR",
+        "FIVESIM_PRODUCT",
+        "FIVESIM_MAX_PRICE",
         "PROXY_POOL",
         # Fallback, retry & runtime limits.
         "SMS_FALLBACK_HERO_ON_NO_NUMBERS",
@@ -262,10 +268,12 @@ class SmsConfigStore:
             acquire_priority = "country"
         configured = bool(values["HERO_SMS_API_KEY"].strip())
         getatext_configured = bool(values["GETATEXT_API_KEY"].strip())
+        fivesim_configured = bool(values["FIVESIM_API_KEY"].strip())
         active_provider = values["SMS_PROVIDER"].strip().lower()
-        if active_provider not in {"hero", "getatext"}:
+        if active_provider not in {"hero", "getatext", "5sim"}:
             active_provider = "hero"
         getatext_max_price = stored_price("GETATEXT_MAX_PRICE", label="Getatext 价格上限") or "0.20"
+        fivesim_max_price = stored_price("FIVESIM_MAX_PRICE", label="5sim 价格上限")
         try:
             country_max_prices = normalize_country_max_prices(values["HERO_SMS_COUNTRY_MAX_PRICES"])
         except ValueError:
@@ -292,6 +300,11 @@ class SmsConfigStore:
             "getatext_service": values["GETATEXT_SERVICE"].strip() or "chatgpt",
             "getatext_max_price": getatext_max_price,
             "getatext_credential_configured": getatext_configured,
+            "fivesim_country": values["FIVESIM_COUNTRY"].strip() or "any",
+            "fivesim_operator": values["FIVESIM_OPERATOR"].strip() or "any",
+            "fivesim_product": values["FIVESIM_PRODUCT"].strip() or "openai",
+            "fivesim_max_price": fivesim_max_price,
+            "fivesim_credential_configured": fivesim_configured,
             "proxy_pool": values["PROXY_POOL"].strip(),
             "fallback_hero_on_no_numbers": _stored_boolean(
                 values["SMS_FALLBACK_HERO_ON_NO_NUMBERS"], True
@@ -309,10 +322,13 @@ class SmsConfigStore:
 
     def reveal_credential(self, provider: str = "hero") -> str:
         requested = _single_line(provider or "hero", field="短信平台", max_length=20).lower()
-        if requested not in {"hero", "getatext"}:
-            raise ValueError("短信平台仅支持 hero 或 getatext")
+        if requested not in {"hero", "getatext", "5sim"}:
+            raise ValueError("短信平台仅支持 Hero SMS、Getatext 或 5sim")
         with self._lock:
-            key = "GETATEXT_API_KEY" if requested == "getatext" else "HERO_SMS_API_KEY"
+            key = {
+                "getatext": "GETATEXT_API_KEY",
+                "5sim": "FIVESIM_API_KEY",
+            }.get(requested, "HERO_SMS_API_KEY")
             return self._values()[key].strip()
 
     def save(self, payload: Mapping) -> dict:
@@ -321,11 +337,11 @@ class SmsConfigStore:
             field="短信平台",
             max_length=20,
         ).lower() or "hero"
-        if requested_provider not in {"hero", "getatext"}:
-            raise ValueError("短信平台仅支持 Hero SMS 或 Getatext")
+        if requested_provider not in {"hero", "getatext", "5sim"}:
+            raise ValueError("短信平台仅支持 Hero SMS、Getatext 或 5sim")
         if "provider_order" in payload:
             providers = {str(item or "").strip().lower() for item in _sequence(payload.get("provider_order"))}
-            if providers - {"", "hero", "getatext"}:
+            if providers - {"", "hero", "getatext", "5sim"}:
                 raise ValueError("本项目不支持其他服务商回退")
 
         with self._lock:
@@ -400,6 +416,34 @@ class SmsConfigStore:
             )
             or "0.20"
         )
+        fivesim_country = (
+            _single_line(
+                payload.get("fivesim_country", current["FIVESIM_COUNTRY"] or "any"),
+                field="5sim 国家",
+                max_length=256,
+            ).lower()
+            or "any"
+        )
+        fivesim_operator = (
+            _single_line(
+                payload.get("fivesim_operator", current["FIVESIM_OPERATOR"] or "any"),
+                field="5sim 运营商",
+                max_length=64,
+            ).lower()
+            or "any"
+        )
+        fivesim_product = (
+            _single_line(
+                payload.get("fivesim_product", current["FIVESIM_PRODUCT"] or "openai"),
+                field="5sim 产品代码",
+                max_length=64,
+            ).lower()
+            or "openai"
+        )
+        fivesim_max_price = normalize_price(
+            payload.get("fivesim_max_price", current["FIVESIM_MAX_PRICE"]),
+            field="5sim 价格上限",
+        )
 
         if "country_max_prices" in payload:
             country_max_prices = normalize_country_max_prices(
@@ -415,10 +459,15 @@ class SmsConfigStore:
             except ValueError:
                 country_max_prices = {}
 
+        effective_sms_service = (
+            getatext_service
+            if requested_provider == "getatext"
+            else (fivesim_product if requested_provider == "5sim" else "dr")
+        )
         updates = {
             "SMS_PROVIDER": requested_provider,
             "SMS_COUNTRY": countries[0] if countries else (current_country or "33"),
-            "SMS_SERVICE": getatext_service if requested_provider == "getatext" else "dr",
+            "SMS_SERVICE": effective_sms_service,
             "SMS_MAX_PRICE": max_price,
             "SMS_MAX_RETRIES": _integer(
                 payload.get("max_retries", current["SMS_MAX_RETRIES"] or 10),
@@ -468,6 +517,10 @@ class SmsConfigStore:
             "HERO_SMS_REUSE_ENABLED": "true" if reuse_enabled else "false",
             "GETATEXT_SERVICE": getatext_service,
             "GETATEXT_MAX_PRICE": getatext_max_price,
+            "FIVESIM_COUNTRY": fivesim_country,
+            "FIVESIM_OPERATOR": fivesim_operator,
+            "FIVESIM_PRODUCT": fivesim_product,
+            "FIVESIM_MAX_PRICE": fivesim_max_price,
         }
         if "proxy_pool" in payload:
             updates["PROXY_POOL"] = _single_line(
@@ -519,6 +572,13 @@ class SmsConfigStore:
             updates["GETATEXT_API_KEY"] = ""
         elif getatext_credential:
             updates["GETATEXT_API_KEY"] = getatext_credential
+        fivesim_credential = _single_line(
+            payload.get("fivesim_credential"), field="5sim API Key"
+        )
+        if payload.get("clear_fivesim_credential") is True:
+            updates["FIVESIM_API_KEY"] = ""
+        elif fivesim_credential:
+            updates["FIVESIM_API_KEY"] = fivesim_credential
 
         with self._lock:
             self._write(updates)

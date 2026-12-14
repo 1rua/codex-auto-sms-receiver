@@ -137,6 +137,9 @@ class CodexJobManager:
             if sms_provider == "getatext":
                 if not _project_env(self.settings.project_root, "GETATEXT_API_KEY").strip():
                     return {"available": False, "reason": "Getatext 缺少 GETATEXT_API_KEY"}
+            elif sms_provider == "5sim":
+                if not _project_env(self.settings.project_root, "FIVESIM_API_KEY").strip():
+                    return {"available": False, "reason": "5sim 缺少 FIVESIM_API_KEY"}
             else:
                 if not _project_env(self.settings.project_root, "HERO_SMS_API_KEY").strip():
                     return {"available": False, "reason": "Hero SMS 缺少 HERO_SMS_API_KEY"}
@@ -155,7 +158,7 @@ class CodexJobManager:
         return {
             "driver": _project_env(self.settings.project_root, "CODEX_OAUTH_DRIVER", "protocol"),
             "auth_source": _project_env(self.settings.project_root, "CODEX_AUTH_URL_SOURCE", "local") or "local",
-            "sms_provider": sms_provider if sms_provider in {"hero", "getatext"} else "hero",
+            "sms_provider": sms_provider if sms_provider in {"hero", "getatext", "5sim"} else "hero",
             "outlook_fetch_mode": os.getenv("OUTLOOK_FETCH_MODE", "direct") or "direct",
             "pipeline_max_concurrency": self._max_concurrency(),
             "pipeline_max_retries": self._MAX_RETRY_LIMIT,
@@ -955,7 +958,9 @@ class CodexJobManager:
             fast_retry_delay = 5
             if int(job.get("attempt") or 0) >= int(job.get("max_attempts") or 1):
                 job["max_attempts"] = int(job.get("attempt") or 1) + 1
-            message = f"Getatext 409，已切换 HeroSMS 重新登录重试：{message}"
+            current_sms = _project_env(self.settings.project_root, "SMS_PROVIDER", "hero").strip().lower()
+            src_label = "5sim" if current_sms == "5sim" else "Getatext"
+            message = f"{src_label} 409，已切换 HeroSMS 重新登录重试：{message}"
         elif self._has_multi_proxy_pool():
             lower_msg = f"{status} {message}".casefold()
             if failure_code == "fraud_guard":

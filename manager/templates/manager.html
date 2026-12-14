@@ -275,7 +275,7 @@
             <span data-update-state>正在检查 GitHub…</span>
           </div>
         </div>
-        <a class="action" href="/">打开接码工作台</a>
+        <a class="action" href="{{ base_path }}/">打开接码工作台</a>
       </article>
 
       <article class="module converter" data-project-key="converter">
@@ -289,7 +289,7 @@
             <span data-update-state>正在检查 GitHub…</span>
           </div>
         </div>
-        <a class="action" href="/tools/session-converter/">打开格式转换器</a>
+        <a class="action" href="{{ base_path }}/tools/session-converter/">打开格式转换器</a>
       </article>
     </section>
 
@@ -300,8 +300,9 @@
   </main>
   <script>
     (() => {
+      const basePath = {{ base_path | tojson }};
       const note = document.getElementById("status-note");
-      fetch("/api/manager/status", { credentials: "same-origin" })
+      fetch(`${basePath}/api/manager/status`, { credentials: "same-origin" })
         .then((response) => {
           if (!response.ok) throw new Error("status unavailable");
           return response.json();

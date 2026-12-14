@@ -21,7 +21,7 @@
   </style>
 </head>
 <body>
-  <form class="card" method="post" action="/login">
+  <form class="card" method="post" action="{{ url_for('login_view') }}">
     <div class="badge">管理员鉴权已启用</div>
     <h1>Codex Auto SMS Receiver</h1>
     <p class="sub">请输入管理员密码以访问接码工作台与凭证管理。</p>
