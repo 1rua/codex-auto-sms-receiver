@@ -25,4 +25,4 @@ EXPOSE 5015
 HEALTHCHECK --interval=30s --timeout=5s --start-period=15s --retries=3 \
     CMD curl -fsS http://127.0.0.1:5015/health || exit 1
 
-CMD ["python", "app.py", "--host", "0.0.0.0", "--port", "5015"]
+CMD ["python", "manager_app.py", "--host", "0.0.0.0", "--port", "5015"]

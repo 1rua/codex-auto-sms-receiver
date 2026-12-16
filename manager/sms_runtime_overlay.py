@@ -493,7 +493,12 @@ def _managed_phone_verification(module: Any, session: Any) -> None:
                     err_msg = ""
                     err_keys: list[str] = []
                     try:
-                        parsed_err = _resp_json(send_response)
+                        resp_json_fn = getattr(module, "_resp_json", None)
+                        parsed_err = (
+                            resp_json_fn(send_response)
+                            if callable(resp_json_fn)
+                            else send_response.json()
+                        )
                         if isinstance(parsed_err, dict):
                             err_keys = [str(k) for k in list(parsed_err.keys())[:8]]
                             err_obj = parsed_err.get("error")
