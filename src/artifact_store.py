@@ -94,11 +94,11 @@ _OLD_OTP_SECRET = re.compile(
 )
 _PASSWORD_TOTP_MATERIAL = re.compile(
     r"(?i)([A-Z0-9.!#$%&'*+/=?^_`{|}~-]+@[A-Z0-9.-]+\.[A-Z]{2,63})"
-    r"(?:\||----|====)([^\r\n]+)(?:\||----|====)([A-Z2-7][A-Z2-7=\s-]{7,})"
+    r"(?:\||-{4,}|={4,})([^\r\n]+)(?:\||-{4,}|={4,})([A-Z2-7][A-Z2-7=\s-]{7,})"
 )
 _GENERIC_API_KEY_MATERIAL = re.compile(
     r"(?i)([A-Z0-9.!#$%&'*+/=?^_`{|}~-]+@[A-Z0-9.-]+\.[A-Z]{2,63})"
-    r"((?:----|====))(?!https?://)([^\s\r\n]+)"
+    r"((?:-{4,}|={4,}))(?!https?://)([^\s\r\n]+)"
 )
 _OTPAUTH_URI = re.compile(r"(?i)\botpauth://[^\s<>'\"(){}\uff0c\u3002\uff1b]+")
 _EMAIL_ADDRESS = re.compile(

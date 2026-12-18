@@ -3,6 +3,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import re
 import secrets
 import threading
 import time
@@ -17,6 +18,27 @@ from .totp_auth import normalize_totp_secret
 
 _ICLOUD_CODE_API_BASE = "https://icloud.xbovo.online/api/v1/code"
 _URL_OTP_SOURCES = {"generic_api", "code_url"}
+# 兼容 4 个及以上连续横杠或等号作为字段分隔符（如 ---- / ----- / ==== / =====）
+_DASH_SEP_RE = re.compile(r"-{4,}")
+_EQ_SEP_RE = re.compile(r"={4,}")
+_PIPE_SEP_RE = re.compile(r"\|")
+_MULTI_SEPS = (_DASH_SEP_RE, _EQ_SEP_RE)
+_TOTP_SEPS = (_DASH_SEP_RE, _EQ_SEP_RE, _PIPE_SEP_RE)
+
+
+def _split_three_parts(line: str, sep_re: re.Pattern[str]) -> list[str] | None:
+    """按首尾分隔符切分为 3 段，允许密码中本身包含分隔字符。"""
+
+    matches = list(sep_re.finditer(line))
+    if len(matches) < 2 or matches[0].start() <= 0:
+        return None
+    first = matches[0]
+    last = matches[-1]
+    return [
+        line[: first.start()].strip(),
+        line[first.end() : last.start()].strip(),
+        line[last.end() :].strip(),
+    ]
 
 
 def _now() -> str:
@@ -261,31 +283,24 @@ class MailboxStore:
     def _detect_line(line: str) -> tuple[str, list[str]] | None:
         """Auto-detect account import format for a single non-empty line."""
         # 1) Outlook 4-field format: email----password----client_id----refresh_token
-        for sep in ("----", "===="):
-            if sep in line:
-                parts = [p.strip() for p in line.split(sep)]
+        for sep_re in _MULTI_SEPS:
+            if sep_re.search(line):
+                parts = [p.strip() for p in sep_re.split(line)]
                 if len(parts) >= 4 and "@" in parts[0] and parts[2] and parts[3]:
                     return "outlook", parts
         # 2) Password + 2FA TOTP 3-field format: email----pass----totp or email|pass|totp
-        for sep in ("----", "====", "|"):
-            first_sep = line.find(sep)
-            last_sep = line.rfind(sep)
-            if first_sep > 0 and last_sep > first_sep:
-                parts = [
-                    line[:first_sep].strip(),
-                    line[first_sep + len(sep):last_sep].strip(),
-                    line[last_sep + len(sep):].strip(),
-                ]
-                if "@" in parts[0] and all(parts):
-                    try:
-                        normalize_totp_secret(parts[2])
-                        return "password_totp", parts
-                    except ValueError:
-                        pass
+        for sep_re in _TOTP_SEPS:
+            parts = _split_three_parts(line, sep_re)
+            if parts and "@" in parts[0] and all(parts):
+                try:
+                    normalize_totp_secret(parts[2])
+                    return "password_totp", parts
+                except ValueError:
+                    pass
         # 3) 2-field URL / generic API format
-        for sep in ("----", "===="):
-            if sep in line:
-                parts = [p.strip() for p in line.split(sep, 1)]
+        for sep_re in _MULTI_SEPS:
+            if sep_re.search(line):
+                parts = [p.strip() for p in sep_re.split(line, maxsplit=1)]
                 if len(parts) == 2 and "@" in parts[0] and parts[1]:
                     low = parts[1].casefold()
                     if low.startswith(("http://", "https://")):
@@ -314,29 +329,30 @@ class MailboxStore:
                     continue
                 effective_source, parts = detected
             elif source == "password_totp":
-                sep = None
-                for candidate in ("----", "====", "|"):
-                    first_sep = line.find(candidate)
-                    last_sep = line.rfind(candidate)
-                    if first_sep > 0 and last_sep > first_sep:
-                        sep = candidate
+                parts = None
+                for sep_re in _TOTP_SEPS:
+                    parts = _split_three_parts(line, sep_re)
+                    if parts is not None:
                         break
-                if sep is None:
+                if parts is None:
                     invalid += 1
                     if len(invalid_lines) < 20:
                         invalid_lines.append(line_no)
                     continue
-                first_separator = line.find(sep)
-                last_separator = line.rfind(sep)
-                parts = [
-                    line[:first_separator],
-                    line[first_separator + len(sep):last_separator],
-                    line[last_separator + len(sep):],
-                ]
             elif source in _URL_OTP_SOURCES:
-                parts = line.split("----", 1) if "----" in line else line.split("====", 1)
+                if _DASH_SEP_RE.search(line):
+                    parts = _DASH_SEP_RE.split(line, maxsplit=1)
+                elif _EQ_SEP_RE.search(line):
+                    parts = _EQ_SEP_RE.split(line, maxsplit=1)
+                else:
+                    parts = [line]
             else:
-                parts = line.split("----") if "----" in line else line.split("====")
+                if _DASH_SEP_RE.search(line):
+                    parts = _DASH_SEP_RE.split(line)
+                elif _EQ_SEP_RE.search(line):
+                    parts = _EQ_SEP_RE.split(line)
+                else:
+                    parts = [line]
             parts = [part.strip() for part in parts]
             if effective_source == "outlook":
                 if len(parts) < 4 or not parts[0] or not parts[2] or not parts[3]:
