@@ -571,23 +571,86 @@ class CodexJobManager:
                 worker.start()
                 self._workers.append(worker)
 
+    @staticmethod
+    def _close_queue_quietly(mp_queue: Any) -> None:
+        """安全关闭并放弃后台刷写线程，防止已损坏/死锁的进程队列泄漏句柄。"""
+
+        if mp_queue is None:
+            return
+        cancel = getattr(mp_queue, "cancel_join_thread", None)
+        if callable(cancel):
+            try:
+                cancel()
+            except Exception:
+                pass
+        close = getattr(mp_queue, "close", None)
+        if callable(close):
+            try:
+                close()
+            except Exception:
+                pass
+
+    @staticmethod
+    def _kill_worker_process(worker: Any) -> None:
+        if not worker.is_alive():
+            return
+        try:
+            worker.terminate()
+            worker.join(timeout=2)
+        except Exception:
+            pass
+        if worker.is_alive():
+            kill = getattr(worker, "kill", None)
+            if callable(kill):
+                try:
+                    kill()
+                    worker.join(timeout=1)
+                except Exception:
+                    pass
+
     def _terminate_worker(self, worker_pid: int | None) -> bool:
         """Terminate one timed-out worker and remove it from the live pool."""
 
         if not worker_pid:
             return False
-        terminated = False
+        target = None
         with self._lock:
             for worker in list(self._workers):
                 if int(getattr(worker, "pid", 0) or 0) != int(worker_pid):
                     continue
-                if worker.is_alive():
-                    worker.terminate()
-                    worker.join(timeout=2)
-                terminated = True
+                target = worker
                 break
+        if target is None:
+            return False
+        self._kill_worker_process(target)
+        with self._lock:
             self._workers = [worker for worker in self._workers if worker.is_alive()]
-        return terminated
+        return True
+
+    def _reset_worker_pool(self, count: int) -> None:
+        """终止全部 Worker 并重建 multiprocessing 队列，避免强杀后 POSIX 信号量永久死锁。"""
+
+        with self._lock:
+            old_workers = list(self._workers)
+            self._workers = []
+            old_task_queue = self._task_queue
+            old_result_queue = self._result_queue
+            # 仅重置真实进程队列（带 close 方法）；测试中注入的内存 queue.Queue 交由 fake _ensure_workers 维护
+            reset_task_queue = callable(getattr(old_task_queue, "close", None))
+            reset_result_queue = callable(getattr(old_result_queue, "close", None))
+            if reset_task_queue:
+                self._task_queue = None
+            if reset_result_queue:
+                self._result_queue = None
+
+        for worker in old_workers:
+            self._kill_worker_process(worker)
+        if reset_task_queue:
+            self._close_queue_quietly(old_task_queue)
+        if reset_result_queue:
+            self._close_queue_quietly(old_result_queue)
+
+        self._ensure_workers(max(1, int(count or 1)))
 
     def _configured_proxy_pool(self) -> list[str]:
         from .proxy_health import parse_proxy_pool
@@ -1042,6 +1105,7 @@ class CodexJobManager:
 
         while True:
             timed_out_worker_pids: list[int] = []
+            reset_worker_pool = False
             desired_workers = 1
             pipeline_finished = False
             with self._lock:
@@ -1092,9 +1156,8 @@ class CodexJobManager:
                     if worker_pid:
                         timed_out_worker_pids.append(worker_pid)
                     elif startup_stalled:
-                        timed_out_worker_pids.extend(
-                            int(getattr(w, "pid", 0) or 0) for w in self._workers
-                        )
+                        # Worker 启动超时往往意味着共享进程队列锁已损坏，必须整池连同队列一并重建
+                        reset_worker_pool = True
                     if job is None or str(job.get("status") or "") != "running":
                         continue
                     timeout_msg = (
@@ -1114,6 +1177,23 @@ class CodexJobManager:
                         pipeline,
                     )
                     changed = True
+                if reset_worker_pool and inflight:
+                    # 重建整池会终止其余 Worker，同步回收尚未超时的在途任务以便立即重试
+                    for other_dispatch_id, other_active in list(inflight.items()):
+                        inflight.pop(other_dispatch_id, None)
+                        self._active_dispatches.pop(other_dispatch_id, None)
+                        other_job = self._jobs.get(str(other_active.get("job_id") or ""))
+                        if other_job is None or str(other_job.get("status") or "") != "running":
+                            continue
+                        self._handle_result_locked(
+                            other_job,
+                            {
+                                "error_type": "TaskTimeoutError",
+                                "error": "任务执行超时：Worker 进程池已重建，自动重新排队重试",
+                            },
+                            pipeline,
+                        )
+                        changed = True
                 ready = [] if pipeline.get("pause_requested") else [
                     self._jobs[job_id]
                     for job_id in job_ids
@@ -1176,22 +1256,28 @@ class CodexJobManager:
                     self._persist_locked()
                     pipeline_finished = True
 
-            if timed_out_worker_pids:
+            if reset_worker_pool:
+                self._reset_worker_pool(desired_workers)
+            elif timed_out_worker_pids:
                 for worker_pid in set(timed_out_worker_pids):
                     self._terminate_worker(worker_pid)
                 self._ensure_workers(desired_workers)
             if pipeline_finished:
                 return
 
+            result_queue = self._result_queue
+            if result_queue is None:
+                time.sleep(0.1)
+                continue
             try:
-                first_response = self._result_queue.get(timeout=0.5)
-            except queue.Empty:
+                first_response = result_queue.get(timeout=0.5)
+            except (queue.Empty, ValueError, OSError, EOFError):
                 continue
             responses = [first_response]
             while len(responses) < 32:
                 try:
-                    responses.append(self._result_queue.get_nowait())
-                except queue.Empty:
+                    responses.append(result_queue.get_nowait())
+                except (queue.Empty, ValueError, OSError, EOFError):
                     break
             completed_batch: list[tuple[str, dict[str, Any]]] = []
             for response in responses:
@@ -1312,10 +1398,11 @@ class CodexJobManager:
             self._persist_locked()
             public = self._pipeline_public_locked(pipeline)
 
-        for worker_pid in set(worker_pids):
-            self._terminate_worker(worker_pid)
         if running_job_ids:
-            self._ensure_workers(desired_workers)
+            self._reset_worker_pool(desired_workers)
+        elif worker_pids:
+            for worker_pid in set(worker_pids):
+                self._terminate_worker(worker_pid)
         return public
 
     def set_pipeline_concurrency(self, pipeline_id: str, concurrency: int) -> dict[str, Any] | None:
@@ -1418,9 +1505,7 @@ class CodexJobManager:
                         job["message"] = "已停止派发后续任务；再次点击可强制立即终止"
             self._persist_locked()
         if force_kill:
-            for wpid in set(p for p in worker_pids if p):
-                self._terminate_worker(wpid)
-            self._ensure_workers(desired_workers)
+            self._reset_worker_pool(desired_workers)
         return True
 
     def stop(self, job_id: str) -> bool:

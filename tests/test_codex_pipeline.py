@@ -684,3 +684,89 @@ def test_public_job_ignores_deleted_or_outside_log_paths(tmp_path: Path):
     )
     assert public["has_log"] is False
     assert public["log_count"] == 0
+
+
+def test_reset_worker_pool_replaces_queues_and_recovers_after_forced_termination(tmp_path: Path):
+    """强杀正在阻塞等待 task_queue.get() 的多进程 Worker 后，重建池子必须换掉队列且新 Worker 立即可用。"""
+
+    mailbox_store, _ = _mailboxes(tmp_path, count=1)
+    manager = CodexJobManager(_settings(tmp_path), mailbox_store)
+    try:
+        manager._ensure_workers(2)
+        old_workers = list(manager._workers)
+        old_pids = {worker.pid for worker in old_workers}
+        old_task_queue = manager._task_queue
+        old_result_queue = manager._result_queue
+        assert len(old_workers) == 2
+        assert all(worker.is_alive() for worker in old_workers)
+
+        # 等 Worker 进入 task_queue.get() 阻塞态后再整池强杀重建
+        time.sleep(0.5)
+        manager._reset_worker_pool(2)
+
+        assert all(not worker.is_alive() for worker in old_workers)
+        assert manager._task_queue is not old_task_queue
+        assert manager._result_queue is not old_result_queue
+        new_workers = list(manager._workers)
+        assert len(new_workers) == 2
+        assert all(worker.is_alive() for worker in new_workers)
+        assert {worker.pid for worker in new_workers}.isdisjoint(old_pids)
+
+        # 向新队列发送 2 个哨兵 None，确认新 Worker 未死锁且能干净退出
+        manager._task_queue.put(None)
+        manager._task_queue.put(None)
+        for worker in new_workers:
+            worker.join(timeout=10)
+            assert worker.exitcode == 0
+    finally:
+        for worker in list(manager._workers):
+            manager._kill_worker_process(worker)
+        manager._close_queue_quietly(manager._task_queue)
+        manager._close_queue_quietly(manager._result_queue)
+
+
+def test_force_stop_pipeline_triggers_full_worker_pool_reset(tmp_path: Path):
+    """二次点击强制停止流水线时必须调用 _reset_worker_pool，防止残留损坏队列。"""
+
+    mailbox_store, emails = _mailboxes(tmp_path, count=1)
+    manager = CodexJobManager(_settings(tmp_path), mailbox_store)
+    manager.availability = lambda: {"available": True, "reason": ""}
+    started = threading.Event()
+    release = threading.Event()
+
+    def handler(task):
+        started.set()
+        release.wait(timeout=3)
+        return {
+            "dispatch_id": task["dispatch_id"],
+            "job_id": task["job_id"],
+            "attempt": task["attempt"],
+            "result": {"ok": True, "status": "success", "message": "done"},
+        }
+
+    _install_fake_workers(manager, handler=handler, worker_count=1)
+    reset_calls: list[int] = []
+    orig_reset = manager._reset_worker_pool
+
+    def spy_reset(count: int):
+        reset_calls.append(count)
+        orig_reset(count)
+
+    manager._reset_worker_pool = spy_reset
+
+    pipeline = manager.start_batch(emails, concurrency=1, retry_limit=0)
+    assert started.wait(timeout=3)
+    # 第一次停止进入 stopping，第二次停止触发 force_kill 并整池重置
+    assert manager.stop_pipeline(pipeline["id"]) is True
+    assert manager.stop_pipeline(pipeline["id"]) is True
+    release.set()
+
+    finished = _wait_for(
+        lambda: (
+            value
+            if not (value := manager.pipeline_overview(pipeline["id"]))["active"]
+            else None
+        )
+    )
+    assert finished["status"] == "stopped"
+    assert reset_calls == [1]
